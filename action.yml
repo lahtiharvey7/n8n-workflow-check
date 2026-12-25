@@ -1,0 +1,37 @@
+name: n8n workflow check
+description: Fail a pull request that breaks an n8n workflow or adds a credential to one
+branding:
+  icon: check-circle
+  color: orange
+inputs:
+  paths:
+    description: Files or folders to check, one per line
+    default: "."
+  since:
+    description: "Commit to compare with. Default: the pull request's base or the previous push. Use 'none' to check every file in full."
+    default: ""
+  args:
+    description: Extra options, one per line, such as --strict
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_SINCE: ${{ inputs.since }}
+        INPUT_ARGS: ${{ inputs.args }}
+        BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        CHECK: ${{ github.action_path }}/n8n_workflow_check.py
+      run: |
+        set -euo pipefail
+        options=(--format github)
+        since="${INPUT_SINCE:-$BASE}"
+        # A new branch has no previous push; its "before" is all zeros.
+        if [[ -n "$since" && "$since" != none && ! "$since" =~ ^0+$ ]]; then
+          git cat-file -e "$since^{commit}" 2>/dev/null || git fetch --quiet --depth=1 origin "$since"
+          options+=("--since=$since")
+        fi
+        while IFS= read -r line; do [[ -n "$line" ]] && options+=("$line"); done <<< "$INPUT_ARGS"
+        while IFS= read -r line; do [[ -n "$line" ]] && options+=("$line"); done <<< "$INPUT_PATHS"
+        python3 "$CHECK" "${options[@]}"

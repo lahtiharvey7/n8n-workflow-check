@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest discover -s tests -v
+      - name: Install it the way a user would
+        run: |
+          pip install .
+          cd /tmp
+          n8n-workflow-check --version
+          n8n-workflow-check "$GITHUB_WORKSPACE/examples/healthy.json"
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m unittest discover -s tests -v
+
+  action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: A healthy workflow passes
+        uses: ./
+        with:
+          paths: examples/healthy.json
+          since: none
+      - name: A damaged workflow fails
+        id: damaged
+        continue-on-error: true
+        uses: ./
+        with:
+          paths: examples/damaged.json
+          since: none
+      - run: test "${{ steps.damaged.outcome }}" = failure
+      - name: Prepare a commit that damages a working file
+        run: |
+          git config user.name ci && git config user.email ci@example.com
+          git rev-parse HEAD > /tmp/before
+          cp examples/damaged.json examples/healthy.json
+          git commit -qam "Damage a working file"
+          echo "BEFORE=$(cat /tmp/before)" >> "$GITHUB_ENV"
+      - name: The commit is caught
+        id: compared
+        continue-on-error: true
+        uses: ./
+        with:
+          since: ${{ env.BEFORE }}
+      - run: test "${{ steps.compared.outcome }}" = failure
+      - name: Old problems do not block it
+        uses: ./
+        with:
+          paths: |
+            examples/damaged.json
+          since: ${{ env.BEFORE }}
+
+  hook:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          pipx install pre-commit
+          pre-commit try-repo . n8n-workflow-check --files examples/healthy.json
+          if pre-commit try-repo . n8n-workflow-check --files examples/damaged.json; then exit 1; fi

@@ -1,0 +1,5 @@
+- id: n8n-workflow-check
+  name: Check n8n workflows
+  entry: n8n-workflow-check --allow-empty
+  language: python
+  files: \.json$
