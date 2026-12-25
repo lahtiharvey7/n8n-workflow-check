@@ -14,7 +14,7 @@ import n8n_workflow_check as tool  # noqa: E402
 
 
 def node(name, kind="n8n-nodes-base.set", params=None, **extra):
-    return {"id": f"id-{name}", "name": name, "type": kind, "parameters": params or {}, **extra}
+    return {"id": f"id-{name}", "name": name, "type": kind, "position": [0, 0], "parameters": params or {}, **extra}
 
 
 def link(*targets, kind="main"):
@@ -52,24 +52,30 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(rules(broken), ["missing-source", "missing-target"])
 
     def test_duplicate_names(self):
-        self.assertEqual(rules(flow(node("A"), node("A"))), ["duplicate-name"])
+        self.assertEqual(rules(flow(node("A"), node("A", id="other"))), ["duplicate-name"])
+        self.assertEqual(rules(flow(node("A"), node("B", id="id-A"))), ["duplicate-id"])
+        self.assertEqual(rules(flow(node("A", id=""), node("B", id=""))), [])
 
     def test_sharing_warnings(self):
         shared = flow(node("A", credentials={"slackApi": {"id": "7", "name": "Mine"}},
                            params={"doc": "1" + "aB3" * 14 + "x"}), pinData={"A": [{}]})
         self.assertEqual(rules(shared, "warning"), ["credential-id", "pinned-data", "resource-id"])
 
-    def test_harmless_duplicates_and_leftovers(self):
-        note = "n8n-nodes-base.stickyNote"
-        self.assertEqual(rules(flow(node("Note", note), node("Note", note))), [])
-        self.assertEqual(rules(flow(node("A"), connections={"Ghost": {"main": [[]]}})), [])
+    def test_missing_source_says_what_it_breaks(self):
+        renamed = tool.check(flow(node("Start"), node("A"), connections={"Old start": link("A")}))
+        self.assertIn("'A' no longer gets its input", renamed[0]["message"])
+        leftover = tool.check(flow(node("Start"), node("A"), connections={"Start": link("A"), "Ghost": {"main": [[]]}}))
+        self.assertEqual([f["rule"] for f in leftover], ["missing-source"])
+        self.assertNotIn("input", leftover[0]["message"])
 
-    def test_missing_source_matters_when_a_node_loses_its_input(self):
-        renamed = flow(node("Start"), node("A"), connections={"Old start": link("A")})
-        self.assertEqual(rules(renamed, "error"), ["missing-source"])
-        leftover = flow(node("Start"), node("A"), connections={"Start": link("A"), "Ghost": link("A")})
-        self.assertEqual(rules(leftover, "error"), [])
-        self.assertEqual(rules(leftover, "warning"), ["missing-source"])
+    def test_malformed(self):
+        for change in ({"position": None}, {"position": [1]}, {"position": [1, True]}, {"type": ""}, {"parameters": []},
+                       {"id": 7}, {"disabled": None}, {"typeVersion": "1"}):
+            self.assertIn("malformed", rules(flow({**node("A"), **change})), change)
+        for index in (-1, 1.5, 1001, "0", None, float("inf"), float("nan")):
+            bad = flow(node("A"), node("B"), connections={"A": {"main": [[{"node": "B", "type": "main", "index": index}]]}})
+            self.assertEqual(rules(bad), ["malformed"], index)
+        self.assertEqual(rules(flow(node("A"), node("B"), connections={"A": {"main": [None, [], link("B")["main"][0]]}})), [])
 
     def test_words_that_look_like_keys(self):
         for text in ("task-ticket-status-updated-by-customer", "sk-reminder-for-new-customers", ".risk-email-header-container-2025"):
@@ -199,7 +205,7 @@ class FileTests(FolderCase):
     def test_exit_codes(self):
         self.write("ok.json", flow(node("A")))
         self.assertEqual(run(self.folder)[0], 0)
-        self.write("bad.json", flow(node("A"), node("A")))
+        self.write("bad.json", flow(node("A"), node("A", id="2")))
         self.assertEqual(run(self.folder)[0], 1)
         self.assertEqual(run(self.folder, "--ignore", "duplicate-name")[0], 0)
         self.assertEqual(run(self.folder / "nope")[0], 2)
@@ -236,7 +242,7 @@ class SinceTests(FolderCase):
         self.good = flow(node("A", params={"x": 1}), node("Chat", "@n8n/n8n-nodes-langchain.agent", {"m": 1}), node("C"),
                          connections={"A": link("Chat"), "Chat": link("C")})
         self.write("flöw one.json", self.good)
-        self.write("old-problem.json", flow(node("A"), node("A")))
+        self.write("old-problem.json", flow(node("A"), node("A", id="2")))
         self.commit()
 
     def git(self, *args):
@@ -257,7 +263,7 @@ class SinceTests(FolderCase):
         self.assertEqual(self.since(), (0, []))
 
     def test_old_problems_do_not_block_an_edit(self):
-        self.write("old-problem.json", flow(node("A"), node("A"), node("B")))
+        self.write("old-problem.json", flow(node("A"), node("A", id="2"), node("B")))
         self.assertEqual(self.since(), (0, []))
 
     def test_damage_that_looks_valid(self):
@@ -291,7 +297,7 @@ class SinceTests(FolderCase):
         self.assertEqual(self.since(), (1, ["type-lost"]))
 
     def test_new_file_is_checked_in_full(self):
-        self.write("sub/new.json", flow(node("A"), node("A")))
+        self.write("sub/new.json", flow(node("A"), node("A", id="2")))
         self.assertEqual(self.since(), (1, ["duplicate-name"]))
 
     def test_work_merged_since_is_not_blamed_on_this_branch(self):

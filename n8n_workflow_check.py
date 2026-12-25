@@ -25,9 +25,11 @@ RULES = {
     "unreadable": ("error", "the file is not valid JSON, so n8n cannot import it"),
     "placeholder-node": ("error", "a No-Op node still carries another node's settings or AI connection"),
     "missing-target": ("error", "a connection points at a node that is not in the workflow"),
-    "missing-source": ("error", "connections are listed for a node that is not in the workflow (warning if nothing depends on them)"),
+    "missing-source": ("error", "connections are listed for a node that is not in the workflow"),
     "missing-reference": ("error", "an expression reads a node that is not in the workflow"),
     "duplicate-name": ("error", "two nodes share a name, and n8n wires connections by name"),
+    "duplicate-id": ("error", "two nodes share an ID"),
+    "malformed": ("error", "a node or connection lacks something n8n requires, such as a name, type or position"),
     "secret": ("error", "text that looks like a live credential"),
     "type-lost": ("error", "with --since: a working node was turned into a No-Op"),
     "connections-lost": ("error", "with --since: every connection between the remaining nodes is gone"),
@@ -38,6 +40,7 @@ RULES = {
 }
 
 NOOP = "n8n-nodes-base.noOp"
+MAX_INDEX = 1000  # n8n's own limit on inputs and outputs
 SECRETS = re.compile(
     r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}|[sr]k_live_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{30,}"
     r"|github_pat_[A-Za-z0-9_]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|\bAKIA[0-9A-Z]{16}\b"
@@ -216,12 +219,72 @@ def looks_live(match: str) -> bool:
             and not re.search(r"(?i)your|example|x{6}|placeholder|1234567", match))
 
 
+def is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def malformed(workflow: dict):
+    """Yield (node, message) for anything the structure check in n8n 2 rejects."""
+    optional = {"parameters": dict, "id": str, "disabled": bool}
+    for node in workflow["nodes"]:
+        if not isinstance(node, dict):
+            yield None, "an entry in the node list is not a node"
+            continue
+        name, position = node.get("name"), node.get("position")
+        label = name if isinstance(name, str) and name else None
+        for field in ("name", "type"):
+            if not isinstance(node.get(field), str) or not node[field]:
+                yield label, f"has no {field}"
+        if not (isinstance(position, list) and len(position) == 2 and all(map(is_number, position))):
+            yield label, "has no valid position"
+        for field, kind in optional.items():
+            if field in node and not isinstance(node[field], kind):
+                yield label, f"has an invalid '{field}'"
+        if "typeVersion" in node and not is_number(node["typeVersion"]):
+            yield label, "has an invalid 'typeVersion'"
+
+    connections = workflow.get("connections")
+    if not isinstance(connections, dict):
+        yield None, "the connections are not in the form n8n uses"
+    for source, outputs in as_dict(connections).items():
+        if not valid_outputs(outputs):
+            yield source, "has a connection that is not in the form n8n uses"
+
+
+def valid_outputs(outputs) -> bool:
+    return isinstance(outputs, dict) and all(
+        isinstance(branches, list) and all(
+            branch is None or isinstance(branch, list) and all(
+                isinstance(link, dict)
+                and all(isinstance(link.get(field), str) and link[field] for field in ("node", "type"))
+                and is_number(link.get("index")) and 0 <= link["index"] <= MAX_INDEX and link["index"] % 1 == 0
+                for link in branch)
+            for branch in branches)
+        for branches in outputs.values())
+
+
 def check(workflow: dict) -> list[dict]:
     """Return the problems in one workflow as {level, rule, node, message}."""
     found = []
     nodes = nodes_of(workflow)
     connections = as_dict(workflow.get("connections"))
     counts = Counter(name_of(n) for n in nodes)
+    links = list(links_of(workflow))
+    wired = {name for source, target, _ in links for name in (source, target)}
+    ai_sources = {s for s, out in connections.items() if any(str(k).startswith("ai_") for k in as_dict(out))}
+
+    for name, count in counts.items():
+        if count > 1:
+            found.append(finding("duplicate-name", name, f"{count} nodes share this name"))
+    first_with = {}
+    for node in nodes:
+        if isinstance(node.get("id"), str) and node["id"]:
+            first = first_with.setdefault(node["id"], node)
+            if first is not node:
+                found.append(finding("duplicate-id", name_of(node), f"has the same ID as '{name_of(first)}'"))
+    for name, message in malformed(workflow):
+        found.append(finding("malformed", name, message))
+
     links = list(links_of(workflow))
     wired = {name for source, target, _ in links for name in (source, target)}
     ai_sources = {s for s, out in connections.items() if any(str(k).startswith("ai_") for k in as_dict(out))}
@@ -260,14 +323,10 @@ def check(workflow: dict) -> list[dict]:
 
     fed = {(target, kind) for source, target, kind in links if source in counts}
     for source in connections:
-        # n8n skips these silently. That only matters if a node now gets its input from nowhere.
-        served = [(target, kind) for s, target, kind in links if s == source and target in counts]
-        if source not in counts and served:
-            cut_off = sorted({target for target, kind in served if (target, kind) not in fed})
-            if cut_off:
-                found.append(finding("missing-source", source, f"is not in the workflow, so '{cut_off[0]}' no longer gets its input"))
-            else:
-                found.append(finding("missing-source", source, "has leftover connections but is not in the workflow", "warning"))
+        if source not in counts:
+            cut_off = sorted({t for s, t, kind in links if s == source and t in counts and (t, kind) not in fed})
+            effect = f", so '{cut_off[0]}' no longer gets its input" if cut_off else ""
+            found.append(finding("missing-source", source, f"has connections but is not in the workflow{effect}"))
     for source, target, _ in links:
         if target not in counts:
             found.append(finding("missing-target", source, f"connects to '{target}', which is not in the workflow"))

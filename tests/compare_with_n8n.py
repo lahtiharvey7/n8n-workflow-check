@@ -35,6 +35,7 @@ def link(*names):
     return {"main": [[{"node": n, "type": "main", "index": 0} for n in names]]}
 
 
+REFUSED = "refuses to import"
 START, A = node("Start", "manualTrigger"), value("A", "hello")
 CHAIN = {"Start": link("A"), "A": link("B")}
 
@@ -44,6 +45,7 @@ def b(last, *more):
 
 
 # name: (nodes, connections), what n8n does, what the checker says
+# Where n8n 1 and 2 differ, both are listed. n8n 2 checks the structure when it imports; n8n 1 did not.
 CASES = {
     "read an earlier node": (b(value("B", "={{ $('A').item.json.out }}")), "runs", "clean"),
     "read a missing node": (b(value("B", "={{ $('Gone').item.json.out }}")), "fails", "error"),
@@ -61,11 +63,11 @@ CASES = {
     "script has its own $": (b(code("B", "const f = ($) => $('title'); return [{json: {t: f(x => x)}}]")), "runs", "clean"),
     "plain text": (b(value("B", "{{ $('Gone').item }}")), "runs", "clean"),
     "outside the braces": (b(value("B", "=$('title') {{ 1 + 1 }}")), "runs", "clean"),
-    "connection to a missing node": (([START, A], {"Start": link("A"), "A": link("Gone")}), "fails", "error"),
-    "renamed trigger": (([START, A], {"Old start": link("A")}), "skips A", "error"),
-    "leftover connection": (([START, A], {"Start": link("A"), "Ghost": link("A")}), "runs", "warning"),
-    "duplicate names": (b(value("A", "second"), value("B", "={{ $('A').item.json.out }}")), "runs the second A only", "error"),
-    "duplicate sticky notes": (b(value("B", "x"), node("Note", "stickyNote"), node("Note", "stickyNote")), "runs", "clean"),
+    "connection to a missing node": (([START, A], {"Start": link("A"), "A": link("Gone")}), ("fails", REFUSED), "error"),
+    "renamed trigger": (([START, A], {"Old start": link("A")}), ("skips A", REFUSED), "error"),
+    "leftover connection": (([START, A], {"Start": link("A"), "Ghost": link("A")}), ("runs", REFUSED), "error"),
+    "duplicate names": (b(value("A", "second", id="a2"), value("B", "={{ $('A').item.json.out }}")), ("runs the second A only", REFUSED), "error"),
+    "duplicate sticky notes": (b(value("B", "x"), node("Note", "stickyNote"), node("Note", "stickyNote", id="n2")), ("runs", REFUSED), "error"),
     "lost node type": (b(node("B", "noOp", {"model": "gpt", "text": "hi"})), "runs", "error"),  # B silently does nothing
 }
 
@@ -92,19 +94,23 @@ def main(n8n: str) -> int:
         def run(*args):
             return subprocess.run([n8n, *args], env=env, capture_output=True, text=True, timeout=180)
 
-        print("n8n", run("--version").stdout.strip())
+        version = run("--version").stdout.strip()
+        print("n8n", version)
         folder = Path(home, "cases")
         folder.mkdir()
         for i, (name, ((nodes, connections), _, _)) in enumerate(CASES.items()):
             workflow = {"id": f"case{i:012d}", "name": name, "active": False, "nodes": nodes,
                         "connections": connections, "settings": {"executionOrder": "v1"}}
             Path(folder, f"{i}.json").write_text(json.dumps(workflow))
-        done = run("import:workflow", "--separate", f"--input={folder}")
-        if done.returncode:
-            print(done.stdout[-500:], done.stderr[-500:])
-            return 1
         for i, (name, ((nodes, connections), expected, verdict)) in enumerate(CASES.items()):
-            actual = observe(run("execute", f"--id=case{i:012d}", "--rawOutput").stdout)
+            imported = run("import:workflow", f"--input={folder / f'{i}.json'}")
+            text = imported.stdout + imported.stderr
+            if "Successfully imported" in text:
+                actual = observe(run("execute", f"--id=case{i:012d}", "--rawOutput").stdout)
+            else:
+                actual = REFUSED if "invalid" in text else f"unexpected: {text[-300:]}"
+            if isinstance(expected, tuple):
+                expected = expected[0 if version.startswith("1.") else 1]
             levels = {f["level"] for f in check({"nodes": nodes, "connections": connections})}
             said = "error" if "error" in levels else "warning" if levels else "clean"
             good = (actual, said) == (expected, verdict)
