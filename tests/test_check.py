@@ -14,7 +14,7 @@ import n8n_workflow_check as tool  # noqa: E402
 
 
 def node(name, kind="n8n-nodes-base.set", params=None, **extra):
-    return {"id": f"id-{name}", "name": name, "type": kind, "parameters": params or {}, **extra}
+    return {"id": f"id-{name}", "name": name, "type": kind, "position": [0, 0], "parameters": params or {}, **extra}
 
 
 def link(*targets, kind="main"):
@@ -52,12 +52,35 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(rules(broken), ["missing-source", "missing-target"])
 
     def test_duplicate_names(self):
-        self.assertEqual(rules(flow(node("A"), node("A"))), ["duplicate-name"])
+        self.assertEqual(rules(flow(node("A"), node("A", id="other"))), ["duplicate-name"])
+        self.assertEqual(rules(flow(node("A"), node("B", id="id-A"))), ["duplicate-id"])
+        self.assertEqual(rules(flow(node("A", id=""), node("B", id=""))), [])
 
     def test_sharing_warnings(self):
         shared = flow(node("A", credentials={"slackApi": {"id": "7", "name": "Mine"}},
                            params={"doc": "1" + "aB3" * 14 + "x"}), pinData={"A": [{}]})
         self.assertEqual(rules(shared, "warning"), ["credential-id", "pinned-data", "resource-id"])
+
+    def test_missing_source_says_what_it_breaks(self):
+        renamed = tool.check(flow(node("Start"), node("A"), connections={"Old start": link("A")}))
+        self.assertIn("'A' no longer gets its input", renamed[0]["message"])
+        leftover = tool.check(flow(node("Start"), node("A"), connections={"Start": link("A"), "Ghost": {"main": [[]]}}))
+        self.assertEqual([f["rule"] for f in leftover], ["missing-source"])
+        self.assertNotIn("input", leftover[0]["message"])
+
+    def test_malformed(self):
+        for change in ({"position": None}, {"position": [1]}, {"position": [1, True]}, {"type": ""}, {"parameters": []},
+                       {"id": 7}, {"disabled": None}, {"typeVersion": "1"}):
+            self.assertIn("malformed", rules(flow({**node("A"), **change})), change)
+        for index in (-1, 1.5, 1001, "0", None, float("inf"), float("nan")):
+            bad = flow(node("A"), node("B"), connections={"A": {"main": [[{"node": "B", "type": "main", "index": index}]]}})
+            self.assertEqual(rules(bad), ["malformed"], index)
+        self.assertEqual(rules(flow(node("A"), node("B"), connections={"A": {"main": [None, [], link("B")["main"][0]]}})), [])
+
+    def test_words_that_look_like_keys(self):
+        for text in ("task-ticket-status-updated-by-customer", "sk-reminder-for-new-customers", ".risk-email-header-container-2025"):
+            self.assertEqual(rules(flow(node("A", params={"css": text}))), [], text)
+        self.assertEqual(rules(flow(node("A", params={"key": "Bearer sk-" + "a8Kd3Lq9Zx7Vb2Nm5Rt1"}))), ["secret"])
 
     def test_secrets(self):
         key = "AIza" + "Sy4kQ9zXw7LmN2pRt6Vb" + "1Hc8Jd5Gf3Ks0Aq"
@@ -75,7 +98,8 @@ class ReferenceTests(unittest.TestCase):
 
     def test_every_way_to_read_a_node(self):
         for text in ("$('Gone').item.json.a", '$("Gone").all()', '$node["Gone"].json.a', '$items("Gone", 0, 1)',
-                     "`Hi ${ $('Gone').first().json.a }`", "a ? $('Gone').item : 1", "[1].map(i => $('Gone').item)"):
+                     "`Hi ${ $('Gone').first().json.a }`", "a ? $('Gone').item : 1", "[1].map(i => $('Gone').item)",
+                     "$ ('Gone').item", '$node?.["Gone"]?.json', '$item("0").$node["Gone"].json.a'):
             self.assertEqual(self.missing({"v": "={{ " + text + " }}"}), [("N", "error")], text)
             self.assertEqual(self.missing({"jsCode": "return " + text}), [("N", "error")], text)
 
@@ -93,6 +117,10 @@ class ReferenceTests(unittest.TestCase):
             {"jsCode": "const t = \"use {{ $('Gone').item }}\"; return t"},
             {"jsCode": "const $ = cheerio.load(html); return $('#main').text()"},
             {"jsCode": "page.map((i, $) => $('title').text())"},
+            {"jsCode": "page.map($ => $('title').text())"},
+            {"jsCode": "function read(html, $) { return $('title').text() }"},
+            {"jsCode": "return $$('title').text() + my$('body')"},
+            {"query": "{{ $('Gone').item }}"},
             {"jsonBody": "={ \"pageFunction\": \"const $ = context.jQuery; $('title').text()\" }"},
             {"text": "Write $('Gone') to read a node"},
             {"jsCode": r"return s.replace(/['\"]/g, '') + \"$('Gone')\""},
@@ -104,7 +132,17 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(self.missing({"jsCode": "const r = a / b; return $('Gone').all()"}), [("N", "error")])
 
     def test_sql_resolves_without_an_expression_mark(self):
-        self.assertEqual(self.missing({"query": "select '{{ $('Gone').item.json.a }}'"}), [("N", "error")])
+        sql = flow(node("N", "n8n-nodes-base.postgres", {"query": "select '{{ $('Gone').item.json.a }}'"}))
+        self.assertEqual(rules(sql), ["missing-reference"])
+
+    def test_dollar_amounts_do_not_hide_reads(self):
+        self.assertEqual(self.missing({"v": "={{ $('Gone').item.json['Price ($)'] }}"}), [("N", "error")])
+
+    def test_unconnected_nodes_are_warnings(self):
+        workflow = flow(node("Start"), node("A"), node("Spare", params={"v": "={{ $('Gone').item }}"}),
+                        connections={"Start": link("A")})
+        self.assertEqual(rules(workflow, "error"), [])
+        self.assertEqual(rules(workflow, "warning"), ["missing-reference"])
 
     def test_survivable_reads_are_warnings(self):
         self.assertEqual(self.missing({"jsCode": "try { $items('Gone') } catch (e) {}"}), [("N", "warning")])
@@ -167,7 +205,7 @@ class FileTests(FolderCase):
     def test_exit_codes(self):
         self.write("ok.json", flow(node("A")))
         self.assertEqual(run(self.folder)[0], 0)
-        self.write("bad.json", flow(node("A"), node("A")))
+        self.write("bad.json", flow(node("A"), node("A", id="2")))
         self.assertEqual(run(self.folder)[0], 1)
         self.assertEqual(run(self.folder, "--ignore", "duplicate-name")[0], 0)
         self.assertEqual(run(self.folder / "nope")[0], 2)
@@ -204,7 +242,7 @@ class SinceTests(FolderCase):
         self.good = flow(node("A", params={"x": 1}), node("Chat", "@n8n/n8n-nodes-langchain.agent", {"m": 1}), node("C"),
                          connections={"A": link("Chat"), "Chat": link("C")})
         self.write("flöw one.json", self.good)
-        self.write("old-problem.json", flow(node("A"), node("A")))
+        self.write("old-problem.json", flow(node("A"), node("A", id="2")))
         self.commit()
 
     def git(self, *args):
@@ -225,7 +263,7 @@ class SinceTests(FolderCase):
         self.assertEqual(self.since(), (0, []))
 
     def test_old_problems_do_not_block_an_edit(self):
-        self.write("old-problem.json", flow(node("A"), node("A"), node("B")))
+        self.write("old-problem.json", flow(node("A"), node("A", id="2"), node("B")))
         self.assertEqual(self.since(), (0, []))
 
     def test_damage_that_looks_valid(self):
@@ -259,7 +297,7 @@ class SinceTests(FolderCase):
         self.assertEqual(self.since(), (1, ["type-lost"]))
 
     def test_new_file_is_checked_in_full(self):
-        self.write("sub/new.json", flow(node("A"), node("A")))
+        self.write("sub/new.json", flow(node("A"), node("A", id="2")))
         self.assertEqual(self.since(), (1, ["duplicate-name"]))
 
     def test_work_merged_since_is_not_blamed_on_this_branch(self):

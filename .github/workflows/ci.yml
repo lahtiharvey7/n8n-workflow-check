@@ -82,3 +82,15 @@ jobs:
           pipx install pre-commit
           pre-commit try-repo . n8n-workflow-check --files examples/healthy.json
           if pre-commit try-repo . n8n-workflow-check --files examples/damaged.json; then exit 1; fi
+
+  n8n:
+    name: Same verdict as n8n
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm install --prefix /tmp/n8n --no-audit --no-fund --loglevel=error n8n
+      - run: python3 tests/compare_with_n8n.py /tmp/n8n/node_modules/.bin/n8n

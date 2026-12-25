@@ -2,14 +2,14 @@
 
 Finds n8n workflow files that look fine but can't work, and stops a commit from quietly breaking the good ones.
 
-An AI node can turn into a "No Operation" node, or a connection can point at a node that no longer exists, and the file is still valid JSON. Nothing complains until someone runs it. This reads the exported file and tells you first.
+An AI node can turn into a "No Operation" node, or a connection can point at a node that no longer exists, and the file still looks fine. n8n 2 refuses to import some of these. n8n 1 imports them all, then crashes, or reports success after skipping half the work. A lost AI node goes unnoticed in both. This reads the exported file and tells you first.
 
 ```
 $ n8n-workflow-check examples/damaged.json
 examples/damaged.json
   error   placeholder-node [Summarize]: No-Op node still has settings (promptType, text): its real type was lost
   error   missing-reference [Summarize]: reads 'Get orders', which is not in the workflow
-  error   missing-source [Get orders]: has connections but is not in the workflow
+  error   missing-source [Get orders]: has connections but is not in the workflow, so 'Summarize' no longer gets its input
   error   missing-target [Every morning]: connects to 'Get orders', which is not in the workflow
 
 1 workflow file checked, 1 with errors
@@ -21,7 +21,7 @@ It needs Python 3.10 or later and nothing else. It only reads files: it never ru
 
 A popular collection of n8n workflows was [damaged by two bulk commits](https://github.com/Zie619/n8n-workflows/issues/200) in September 2025. AI nodes lost their types, connections pointed nowhere, and the damage was still there more than a year later.
 
-Replaying the worst of those commits with `--since` flags 2,045 of the 2,057 workflows it changed, in about 8 seconds.
+Replaying the worst of those commits with `--since` flags 2,045 of the 2,057 workflows it changed, in about 10 seconds. As of December 2026, n8n 2 refuses to import 1,364 of the 2,061 files in that collection.
 
 ## Use it on pull requests
 
@@ -80,9 +80,11 @@ repos:
 | --- | --- |
 | `unreadable` | The file isn't valid JSON, or has text after the workflow |
 | `placeholder-node` | A No-Op node still carries another node's settings or an AI connection |
-| `missing-target`, `missing-source` | A connection involves a node that isn't in the workflow |
-| `missing-reference` | An expression or Code node reads a node that isn't in the workflow |
-| `duplicate-name` | Two nodes share a name. n8n wires connections by name |
+| `missing-target` | A connection points at a node that isn't in the workflow |
+| `missing-source` | Connections are listed for a node that isn't in the workflow, often a renamed trigger |
+| `missing-reference` | An expression or Code node reads a node that isn't in the workflow. A warning if the node never runs or a `try` block guards it |
+| `duplicate-name`, `duplicate-id` | Two nodes share a name or an ID. n8n 1 runs only one of two nodes with the same name |
+| `malformed` | A node or connection lacks something n8n requires, such as a type or position |
 | `secret` | Text that looks like a live OpenAI, Anthropic, Stripe, GitHub, Slack, Google, AWS, Telegram or Airtable key. The key is never printed |
 | `type-lost` | With `--since`: a working node became a No-Op |
 | `connections-lost` | With `--since`: every connection between the remaining nodes is gone |
@@ -97,6 +99,14 @@ repos:
 | `settings-lost` | With `--since`: a node that had settings now has none |
 
 Exit code: `0` no errors, `1` errors found, `2` nothing could be checked. Use `--format json` for other tools.
+
+## How it's tested
+
+- **By running n8n.** [22 small workflows](tests/compare_with_n8n.py) are imported and run in n8n, and the checker's verdict has to match what happened. It does on n8n 1.123 and 2.50, and the test repeats with the latest n8n on every change here.
+- **Against n8n's own import rules.** n8n 2 checks a workflow's structure when it imports it. On 45,704 public workflow files, and 5,924 deliberately corrupted ones, the two agreed every time on what gets refused.
+- **Against a JavaScript parser.** It read 141,644 expressions and scripts from those files the same way, except for 3 that have no closing braces.
+
+Version 0.1.0 had not been through these. It mistook some ordinary words for API keys and missed some of n8n's rules, so use 0.1.1 or later.
 
 ## What it doesn't do
 
