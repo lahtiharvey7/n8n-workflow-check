@@ -36,7 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: lahtiharvey7/n8n-workflow-check@v0.1.0
+      - uses: lahtiharvey7/n8n-workflow-check@6833ea59adef1ee14e3a9c02bf62f7486a242549  # v0.1.0
         with:
           paths: workflows
 ```
@@ -67,7 +67,7 @@ As a [pre-commit](https://pre-commit.com) hook:
 ```yaml
 repos:
   - repo: https://github.com/lahtiharvey7/n8n-workflow-check
-    rev: v0.1.0
+    rev: 6833ea59adef1ee14e3a9c02bf62f7486a242549  # v0.1.0
     hooks:
       - id: n8n-workflow-check
 ```
