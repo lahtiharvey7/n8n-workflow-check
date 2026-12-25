@@ -19,13 +19,13 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 RULES = {
     "unreadable": ("error", "the file is not valid JSON, so n8n cannot import it"),
     "placeholder-node": ("error", "a No-Op node still carries another node's settings or AI connection"),
     "missing-target": ("error", "a connection points at a node that is not in the workflow"),
-    "missing-source": ("error", "connections are listed for a node that is not in the workflow"),
+    "missing-source": ("error", "connections are listed for a node that is not in the workflow (warning if nothing depends on them)"),
     "missing-reference": ("error", "an expression reads a node that is not in the workflow"),
     "duplicate-name": ("error", "two nodes share a name, and n8n wires connections by name"),
     "secret": ("error", "text that looks like a live credential"),
@@ -39,17 +39,18 @@ RULES = {
 
 NOOP = "n8n-nodes-base.noOp"
 SECRETS = re.compile(
-    r"sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|[sr]k_live_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{30,}"
+    r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}|[sr]k_live_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{30,}"
     r"|github_pat_[A-Za-z0-9_]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|\bAKIA[0-9A-Z]{16}\b"
     r"|\b\d{8,10}:AA[A-Za-z0-9_-]{33}\b|\bpat[A-Za-z0-9]{14}\.[a-f0-9]{64}"
 )
 RESOURCE = re.compile(r"\b1[A-Za-z0-9_-]{43}\b|\bapp(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{14}\b")
 # $('Name'), $node["Name"], $items("Name")
-REFERENCE = re.compile(r"""\$(node\s*\[|items\s*\(|\()\s*(['"`])((?:\\.|(?!\2).)+)\2\s*[\]),]""", re.S)
-OWN_DOLLAR = re.compile(r"(?:\b(?:const|let|var)\s+|[(,]\s*)\$\s*(?:=(?!=)|[,)])")
+REFERENCE = re.compile(r"""\$(node\s*(?:\?\.\s*)?\[|items\s*\(|\s*\()\s*(['"`])((?:\\.|(?!\2).)+)\2\s*[\]),]""", re.S)
+OWN_DOLLAR = re.compile(r"\b(?:const|let|var)\s+\$\s*=|(?<![\w$.])\$\s*=>|\([^()]{0,80}(?<![\w$])\$\s*(?:,[^()]{0,80})?\)\s*(?:=>|\{)")
 CODE_FIELDS = {"jsCode", "functionCode"}
-# These fields resolve {{ }} even when the value is not marked as an expression.
+# These nodes resolve {{ }} in these fields even when the value is not marked as an expression.
 ALWAYS_RESOLVED = {"query", "sqlQuery", "html"}
+RESOLVING_NODES = re.compile(r"(?i)sql|postgres|snowflake|bigquery|cratedb|questdb|timescale|\.(?:html|merge|form)$")
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv"}
 
 
@@ -93,13 +94,13 @@ def name_of(node: dict) -> str:
 
 
 def links_of(workflow: dict):
-    """Yield (source, target) names for every connection."""
+    """Yield (source, target, kind) for every connection."""
     for source, outputs in as_dict(workflow.get("connections")).items():
-        for branches in as_dict(outputs).values():
+        for kind, branches in as_dict(outputs).items():
             for branch in branches if isinstance(branches, list) else []:
                 for link in branch if isinstance(branch, list) else []:
                     if isinstance(link, dict):
-                        yield source, str(link.get("node"))
+                        yield source, str(link.get("node")), str(kind)
 
 
 def strings(value, field=""):
@@ -149,10 +150,10 @@ def live_references(code: str) -> set[str]:
             if literal:
                 i, previous = literal.end(), "/"
                 continue
-        if char == "$":
+        if char == "$" and not (i and (code[i - 1] in "$_" or code[i - 1].isalnum())):
             match = REFERENCE.match(code, i)
             if match:
-                if not (own_dollar and match.group(1) == "("):
+                if not (own_dollar and match.group(1).strip() == "("):
                     names.add(re.sub(r"\\(.)", r"\1", match.group(3)))
                 i, previous = match.end(), ")"
                 continue
@@ -189,14 +190,15 @@ def templates(text: str):
         end += 2
 
 
-def references(params) -> set[str]:
+def references(params, kind: str = "") -> set[str]:
     names: set[str] = set()
+    resolving = ALWAYS_RESOLVED if RESOLVING_NODES.search(kind) else ()
     for field, text in strings(params):
         if "$" not in text:
             continue
         if field in CODE_FIELDS:
             names |= live_references(text)
-        elif text.startswith("=") or field in ALWAYS_RESOLVED:
+        elif text.startswith("=") or field in resolving:
             for expression in templates(text):
                 names |= live_references(expression)
     return names
@@ -209,8 +211,9 @@ def finding(rule, node, message, level=None) -> dict:
 
 
 def looks_live(match: str) -> bool:
-    """Skip obvious stand-ins such as sk-xxxxxxxxxxxxxxxxxxxxxxxx."""
-    return len(set(match)) >= 10 and not re.search(r"(?i)your|example|x{6}|placeholder", match)
+    """Skip stand-ins such as sk-xxxxxxxxxxxxxxxxxxxxxxxx and plain words such as sk-reminder-for-customers."""
+    return (len(set(match)) >= 10 and len(re.findall(r"\d", match)) >= 2
+            and not re.search(r"(?i)your|example|x{6}|placeholder|1234567", match))
 
 
 def check(workflow: dict) -> list[dict]:
@@ -219,10 +222,14 @@ def check(workflow: dict) -> list[dict]:
     nodes = nodes_of(workflow)
     connections = as_dict(workflow.get("connections"))
     counts = Counter(name_of(n) for n in nodes)
+    links = list(links_of(workflow))
+    wired = {name for source, target, _ in links for name in (source, target)}
     ai_sources = {s for s, out in connections.items() if any(str(k).startswith("ai_") for k in as_dict(out))}
 
+    notes = {name_of(n) for n in nodes if str(n.get("type")).endswith("stickyNote")}
+    notes -= {name_of(n) for n in nodes if not str(n.get("type")).endswith("stickyNote")}
     for name, count in counts.items():
-        if count > 1:
+        if count > 1 and name not in notes:
             found.append(finding("duplicate-name", name, f"{count} nodes share this name"))
 
     for node in nodes:
@@ -235,9 +242,10 @@ def check(workflow: dict) -> list[dict]:
 
         if not kind.endswith("stickyNote"):
             code = " ".join(t for f, t in strings(params) if f in CODE_FIELDS)
-            # A disabled node or a try block can survive a missing node.
-            tolerant = bool(node.get("disabled")) or bool(re.search(r"\btry\s*\{", code))
-            for ref in sorted(references(params) - set(counts)):
+            # n8n never runs a disabled or unconnected node, and a try block can survive a missing one.
+            idle = bool(node.get("disabled")) or (len(nodes) > 1 and name not in wired)
+            tolerant = idle or bool(re.search(r"\btry\s*\{", code))
+            for ref in sorted(references(params, kind) - set(counts)):
                 found.append(finding("missing-reference", name, f"reads '{ref}', which is not in the workflow",
                                      "warning" if tolerant else None))
 
@@ -250,10 +258,17 @@ def check(workflow: dict) -> list[dict]:
             if as_dict(credential).get("id"):
                 found.append(finding("credential-id", name, f"carries the exporter's {service} credential ID"))
 
+    fed = {(target, kind) for source, target, kind in links if source in counts}
     for source in connections:
-        if source not in counts:
-            found.append(finding("missing-source", source, "has connections but is not in the workflow"))
-    for source, target in links_of(workflow):
+        # n8n skips these silently. That only matters if a node now gets its input from nowhere.
+        served = [(target, kind) for s, target, kind in links if s == source and target in counts]
+        if source not in counts and served:
+            cut_off = sorted({target for target, kind in served if (target, kind) not in fed})
+            if cut_off:
+                found.append(finding("missing-source", source, f"is not in the workflow, so '{cut_off[0]}' no longer gets its input"))
+            else:
+                found.append(finding("missing-source", source, "has leftover connections but is not in the workflow", "warning"))
+    for source, target, _ in links:
         if target not in counts:
             found.append(finding("missing-target", source, f"connects to '{target}', which is not in the workflow"))
 
@@ -280,9 +295,9 @@ def compare(before: dict, after: dict) -> list[dict]:
         elif old.get("parameters") and not new.get("parameters") and old_type == new_type:
             found.append(finding("settings-lost", name_of(new), "had settings before this change and now has none"))
 
-    surviving = {(renamed[s], renamed[t]) for s, t in links_of(before) if s in renamed and t in renamed}
+    surviving = {(renamed[s], renamed[t]) for s, t, _ in links_of(before) if s in renamed and t in renamed}
     names = set(by_name)
-    kept = {(s, t) for s, t in links_of(after) if s in names and t in names}
+    kept = {(s, t) for s, t, _ in links_of(after) if s in names and t in names}
     if len(surviving) >= 2 and not kept:
         found.append(finding("connections-lost", None, f"all {len(surviving)} connections between the remaining nodes are gone"))
     return found

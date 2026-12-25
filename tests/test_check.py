@@ -59,6 +59,23 @@ class CheckTests(unittest.TestCase):
                            params={"doc": "1" + "aB3" * 14 + "x"}), pinData={"A": [{}]})
         self.assertEqual(rules(shared, "warning"), ["credential-id", "pinned-data", "resource-id"])
 
+    def test_harmless_duplicates_and_leftovers(self):
+        note = "n8n-nodes-base.stickyNote"
+        self.assertEqual(rules(flow(node("Note", note), node("Note", note))), [])
+        self.assertEqual(rules(flow(node("A"), connections={"Ghost": {"main": [[]]}})), [])
+
+    def test_missing_source_matters_when_a_node_loses_its_input(self):
+        renamed = flow(node("Start"), node("A"), connections={"Old start": link("A")})
+        self.assertEqual(rules(renamed, "error"), ["missing-source"])
+        leftover = flow(node("Start"), node("A"), connections={"Start": link("A"), "Ghost": link("A")})
+        self.assertEqual(rules(leftover, "error"), [])
+        self.assertEqual(rules(leftover, "warning"), ["missing-source"])
+
+    def test_words_that_look_like_keys(self):
+        for text in ("task-ticket-status-updated-by-customer", "sk-reminder-for-new-customers", ".risk-email-header-container-2025"):
+            self.assertEqual(rules(flow(node("A", params={"css": text}))), [], text)
+        self.assertEqual(rules(flow(node("A", params={"key": "Bearer sk-" + "a8Kd3Lq9Zx7Vb2Nm5Rt1"}))), ["secret"])
+
     def test_secrets(self):
         key = "AIza" + "Sy4kQ9zXw7LmN2pRt6Vb" + "1Hc8Jd5Gf3Ks0Aq"
         findings = tool.check(flow(node("A", params={"list": [{"key": key}]})))
@@ -75,7 +92,8 @@ class ReferenceTests(unittest.TestCase):
 
     def test_every_way_to_read_a_node(self):
         for text in ("$('Gone').item.json.a", '$("Gone").all()', '$node["Gone"].json.a', '$items("Gone", 0, 1)',
-                     "`Hi ${ $('Gone').first().json.a }`", "a ? $('Gone').item : 1", "[1].map(i => $('Gone').item)"):
+                     "`Hi ${ $('Gone').first().json.a }`", "a ? $('Gone').item : 1", "[1].map(i => $('Gone').item)",
+                     "$ ('Gone').item", '$node?.["Gone"]?.json', '$item("0").$node["Gone"].json.a'):
             self.assertEqual(self.missing({"v": "={{ " + text + " }}"}), [("N", "error")], text)
             self.assertEqual(self.missing({"jsCode": "return " + text}), [("N", "error")], text)
 
@@ -93,6 +111,10 @@ class ReferenceTests(unittest.TestCase):
             {"jsCode": "const t = \"use {{ $('Gone').item }}\"; return t"},
             {"jsCode": "const $ = cheerio.load(html); return $('#main').text()"},
             {"jsCode": "page.map((i, $) => $('title').text())"},
+            {"jsCode": "page.map($ => $('title').text())"},
+            {"jsCode": "function read(html, $) { return $('title').text() }"},
+            {"jsCode": "return $$('title').text() + my$('body')"},
+            {"query": "{{ $('Gone').item }}"},
             {"jsonBody": "={ \"pageFunction\": \"const $ = context.jQuery; $('title').text()\" }"},
             {"text": "Write $('Gone') to read a node"},
             {"jsCode": r"return s.replace(/['\"]/g, '') + \"$('Gone')\""},
@@ -104,7 +126,17 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(self.missing({"jsCode": "const r = a / b; return $('Gone').all()"}), [("N", "error")])
 
     def test_sql_resolves_without_an_expression_mark(self):
-        self.assertEqual(self.missing({"query": "select '{{ $('Gone').item.json.a }}'"}), [("N", "error")])
+        sql = flow(node("N", "n8n-nodes-base.postgres", {"query": "select '{{ $('Gone').item.json.a }}'"}))
+        self.assertEqual(rules(sql), ["missing-reference"])
+
+    def test_dollar_amounts_do_not_hide_reads(self):
+        self.assertEqual(self.missing({"v": "={{ $('Gone').item.json['Price ($)'] }}"}), [("N", "error")])
+
+    def test_unconnected_nodes_are_warnings(self):
+        workflow = flow(node("Start"), node("A"), node("Spare", params={"v": "={{ $('Gone').item }}"}),
+                        connections={"Start": link("A")})
+        self.assertEqual(rules(workflow, "error"), [])
+        self.assertEqual(rules(workflow, "warning"), ["missing-reference"])
 
     def test_survivable_reads_are_warnings(self):
         self.assertEqual(self.missing({"jsCode": "try { $items('Gone') } catch (e) {}"}), [("N", "warning")])
