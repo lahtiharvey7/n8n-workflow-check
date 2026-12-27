@@ -310,6 +310,37 @@ class SinceTests(FolderCase):
         self.git("checkout", "-q", "feature")
         self.assertEqual(self.since("main"), (0, []))
 
+    def test_a_workflow_that_stops_being_one(self):
+        for change in ({"nodes": None}, {"nodes": {}}, {"connections": ...}):
+            with self.subTest(change=change):
+                broken = {k: v for k, v in {**self.good, **change}.items() if v is not ...}
+                self.write("flöw one.json", broken)
+                self.assertEqual(self.since(), (1, ["malformed"]))
+
+    def test_one_workflow_in_a_list_stops_being_one(self):
+        self.write("list.json", [self.good, self.good])
+        self.commit()
+        self.write("list.json", [self.good, {**self.good, "nodes": None}])
+        self.assertEqual(self.since(), (1, ["malformed"]))
+        self.write("list.json", [self.good])  # Taking one out on purpose is fine.
+        self.assertEqual(self.since(), (0, []))
+
+    def test_other_json_is_still_ignored(self):
+        self.write("config.json", {"nodes": None})
+        self.commit()
+        self.write("config.json", {"nodes": {}})
+        self.assertEqual(self.since(), (0, []))
+
+    def test_enabling_a_broken_node_is_an_error(self):
+        code = node("Code", type="n8n-nodes-base.code", parameters={"jsCode": "return $('Missing').all();"}, disabled=True)
+        self.write("off.json", flow(code))
+        self.commit()
+        self.write("off.json", flow({**code, "disabled": False}))
+        self.assertEqual(self.since(), (1, ["missing-reference"]))
+        self.commit()
+        self.write("off.json", flow(code))  # Turning it off again is not a new problem.
+        self.assertEqual(self.since(), (0, []))
+
     def test_bad_commit(self):
         for ref in ("nope", "--output=x"):
             self.assertEqual(run(self.folder, f"--since={ref}")[0], 2)

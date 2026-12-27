@@ -19,7 +19,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 RULES = {
     "unreadable": ("error", "the file is not valid JSON, so n8n cannot import it"),
@@ -420,10 +420,22 @@ def collect(paths: list[Path]) -> list[Path]:
     return list(files)
 
 
+def entries(text: str) -> int:
+    """How many items a file holds: the length of a list, otherwise one."""
+    try:
+        data = json.JSONDecoder().raw_decode(text.lstrip("\ufeff \t\r\n"))[0]
+    except (ValueError, RecursionError):
+        return 1
+    return len(data) if isinstance(data, list) else 1
+
+
 def examine(path: Path, history: History | None) -> list[dict] | None:
     """Return a file's problems, or None if it holds no workflow."""
-    workflows, problem = parse(path.read_text(encoding="utf-8", errors="replace"))
-    if not workflows and not problem:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    workflows, problem = parse(text)
+    old_text = history.text(path) if history else None
+    old, old_problem = parse(old_text) if old_text is not None else ([], None)
+    if not workflows and not problem and not old:
         return None
     found = [finding("unreadable", None, problem)] if problem else []
     for workflow in workflows:
@@ -431,12 +443,23 @@ def examine(path: Path, history: History | None) -> list[dict] | None:
     if history is None:
         return found
 
-    old_text = history.text(path)
-    old, old_problem = parse(old_text) if old_text is not None else ([], None)
-    known = {(f["rule"], f["node"], f["message"]) for w in old for f in check(w)}
+    # A disabled node's problem is a warning. Enabling the node makes it an error, and that is new.
+    known: dict[tuple, set] = {}
+    for f in (f for w in old for f in check(w)):
+        known.setdefault((f["rule"], f["node"], f["message"]), set()).add(f["level"])
     if old_problem:
-        known |= {(f["rule"], f["node"], f["message"]) for f in found if f["rule"] == "unreadable"}
-    found = [f for f in found if (f["rule"], f["node"], f["message"]) not in known]
+        for f in found:
+            if f["rule"] == "unreadable":
+                known[(f["rule"], f["node"], f["message"])] = {f["level"]}
+
+    def is_new(f: dict) -> bool:
+        levels = known.get((f["rule"], f["node"], f["message"]))
+        return not levels or (f["level"] == "error" and "error" not in levels)
+
+    found = [f for f in found if is_new(f)]
+    # Without a list of nodes and a connections key, a file no longer looks like a workflow at all.
+    if not problem and len(workflows) < len(old) and (not workflows or entries(text) >= entries(old_text)):
+        found.append(finding("malformed", None, "this was a workflow before the change, but n8n can no longer import it"))
     if len(old) == len(workflows):
         for before, after in zip(old, workflows):
             lost = compare(before, after)
