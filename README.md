@@ -36,7 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: lahtiharvey7/n8n-workflow-check@4c4e3cfc2321230db6c0f6777b918f1f566ed61a  # v0.1.1
+      - uses: lahtiharvey7/n8n-workflow-check@d52b9725627066e36e5973f97feb7c999a12856a  # v0.1.2
         with:
           paths: workflows
 ```
@@ -67,7 +67,7 @@ As a [pre-commit](https://pre-commit.com) hook:
 ```yaml
 repos:
   - repo: https://github.com/lahtiharvey7/n8n-workflow-check
-    rev: 4c4e3cfc2321230db6c0f6777b918f1f566ed61a  # v0.1.1
+    rev: d52b9725627066e36e5973f97feb7c999a12856a  # v0.1.2
     hooks:
       - id: n8n-workflow-check
 ```
@@ -106,7 +106,7 @@ Exit code: `0` no errors, `1` errors found, `2` nothing could be checked. Use `-
 - **Against n8n's own import rules.** n8n 2 checks a workflow's structure when it imports it. On 45,704 public workflow files, and 5,924 deliberately corrupted ones, the two agreed every time on what gets refused.
 - **Against a JavaScript parser.** It read 141,644 expressions and scripts from those files the same way, except for 3 that have no closing braces.
 
-Version 0.1.0 had not been through these. It mistook some ordinary words for API keys and missed some of n8n's rules, so use 0.1.1 or later.
+Version 0.1.0 had not been through these. It mistook some ordinary words for API keys and missed some of n8n's rules. Version 0.1.1 fixed that, but it missed two kinds of damage with `--since`, so use 0.1.2 or later.
 
 ## What it doesn't do
 
